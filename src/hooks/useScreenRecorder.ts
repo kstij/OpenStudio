@@ -18,6 +18,10 @@ const QHD_PIXELS = QHD_WIDTH * QHD_HEIGHT;
 const BITRATE_4K = 45_000_000;
 const BITRATE_QHD = 28_000_000;
 const BITRATE_BASE = 18_000_000;
+const BITRATE_4K_LINUX = 20_000_000;
+const BITRATE_QHD_LINUX = 14_000_000;
+const BITRATE_BASE_LINUX = 8_000_000;
+const WEBCAM_MAX_BITRATE_LINUX = 4_000_000;
 const HIGH_FRAME_RATE_THRESHOLD = 60;
 const HIGH_FRAME_RATE_BOOST = 1.7;
 
@@ -48,6 +52,7 @@ type UseScreenRecorderReturn = {
 	paused: boolean;
 	elapsedSeconds: number;
 	toggleRecording: () => void;
+	startDisplayCapture: () => void;
 	togglePaused: () => void;
 	restartRecording: () => void;
 	cancelRecording: () => void;
@@ -78,8 +83,10 @@ function createRecorderHandle(stream: MediaStream, options: MediaRecorderOptions
 				chunks.push(event.data);
 			}
 		};
-		recorder.onerror = () => {
-			reject(new Error("Recording failed"));
+		recorder.onerror = (event: Event) => {
+			const mediaError = (event as { error?: Error }).error;
+			console.error("MediaRecorder error:", mediaError ?? event);
+			reject(mediaError ?? new Error("Recording failed"));
 		};
 		recorder.onstop = () => {
 			resolve(new Blob(chunks, { type: mimeType }));
@@ -88,6 +95,44 @@ function createRecorderHandle(stream: MediaStream, options: MediaRecorderOptions
 
 	recorder.start(RECORDER_TIMESLICE_MS);
 	return { recorder, recordedBlobPromise };
+}
+
+function createRecorderWithFallback(
+	stream: MediaStream,
+	mimeCandidates: string[],
+	videoBitsPerSecond: number,
+	audioBitsPerSecond?: number,
+): { handle: RecorderHandle; mimeType: string } {
+	const supported = mimeCandidates.filter((type) => MediaRecorder.isTypeSupported(type));
+	const candidates = supported.length > 0 ? supported : ["video/webm"];
+	let lastError: unknown;
+
+	for (const mimeType of candidates) {
+		try {
+			const handle = createRecorderHandle(stream, {
+				mimeType,
+				videoBitsPerSecond,
+				...(audioBitsPerSecond ? { audioBitsPerSecond } : {}),
+			});
+			return { handle, mimeType };
+		} catch (error) {
+			lastError = error;
+			console.warn(`MediaRecorder failed with mimeType "${mimeType}", trying fallback:`, error);
+		}
+	}
+
+	throw lastError instanceof Error
+		? lastError
+		: new Error("Failed to start MediaRecorder with any supported codec.");
+}
+
+async function safeFixWebmDuration(blob: Blob, durationMs: number): Promise<Blob> {
+	try {
+		return await fixWebmDuration(blob, durationMs);
+	} catch (error) {
+		console.warn("fixWebmDuration failed, saving unpatched WebM blob:", error);
+		return blob;
+	}
 }
 
 export function useScreenRecorder(): UseScreenRecorderReturn {
@@ -127,20 +172,38 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		return accumulatedDurationMs.current + segmentDuration;
 	}, []);
 
-	const selectMimeType = () => {
-		const preferred = [
+	const getMimeTypeCandidates = (isLinux: boolean) => {
+		if (isLinux) {
+			return [
+				"video/webm;codecs=vp9",
+				"video/webm;codecs=vp8",
+				"video/webm",
+				"video/webm;codecs=h264",
+				"video/webm;codecs=av1",
+			];
+		}
+
+		return [
 			"video/webm;codecs=av1",
 			"video/webm;codecs=h264",
 			"video/webm;codecs=vp9",
 			"video/webm;codecs=vp8",
 			"video/webm",
 		];
-
-		return preferred.find((type) => MediaRecorder.isTypeSupported(type)) ?? "video/webm";
 	};
 
-	const computeBitrate = (width: number, height: number) => {
+	const computeBitrate = (width: number, height: number, isLinux: boolean) => {
 		const pixels = width * height;
+		if (isLinux) {
+			if (pixels >= FOUR_K_PIXELS) {
+				return BITRATE_4K_LINUX;
+			}
+			if (pixels >= QHD_PIXELS) {
+				return BITRATE_QHD_LINUX;
+			}
+			return BITRATE_BASE_LINUX;
+		}
+
 		const highFrameRateBoost =
 			TARGET_FRAME_RATE >= HIGH_FRAME_RATE_THRESHOLD ? HIGH_FRAME_RATE_BOOST : 1;
 
@@ -238,15 +301,17 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 						return;
 					}
 					if (screenBlob.size === 0) {
+						console.error("Recorded screen blob is empty (0 bytes). Nothing was saved.");
+						toast.error("Recording stopped without capturing any video data.");
 						return;
 					}
 
-					const fixedScreenBlob = await fixWebmDuration(screenBlob, duration);
+					const fixedScreenBlob = await safeFixWebmDuration(screenBlob, duration);
 					let fixedWebcamBlob: Blob | null = null;
 					if (activeWebcamRecorder) {
 						const webcamBlob = await activeWebcamRecorder.recordedBlobPromise.catch(() => null);
 						if (webcamBlob && webcamBlob.size > 0) {
-							fixedWebcamBlob = await fixWebmDuration(webcamBlob, duration);
+							fixedWebcamBlob = await safeFixWebmDuration(webcamBlob, duration);
 						}
 					}
 
@@ -268,6 +333,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 
 					if (!result.success) {
 						console.error("Failed to store recording session:", result.message);
+						toast.error(result.message || "Failed to save recording.");
 						return;
 					}
 
@@ -280,6 +346,11 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 					await window.electronAPI.switchToEditor();
 				} catch (error) {
 					console.error("Error saving recording:", error);
+					toast.error(
+						error instanceof Error
+							? `Error saving recording: ${error.message}`
+							: "Error saving recording.",
+					);
 				} finally {
 					if (finalizingRecordingId.current === activeRecordingId) {
 						finalizingRecordingId.current = null;
@@ -387,14 +458,15 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		return cleanup;
 	}, [setWebcamEnabled]);
 
-	const startRecording = async () => {
+	const startRecording = async (options?: { useDisplayMedia?: boolean }) => {
+		let isMac = false;
+		let isLinux = false;
 		try {
-			const selectedSource = await window.electronAPI.getSelectedSource();
-			if (!selectedSource) {
-				alert(t("recording.selectSource"));
-				return;
-			}
+			const platform = await window.electronAPI.getPlatform().catch(() => "");
+			isMac = platform === "darwin";
+			isLinux = platform === "linux";
 
+			const shouldUseDisplayMedia = Boolean(options?.useDisplayMedia || isLinux);
 			let screenMediaStream: MediaStream;
 
 			const nativeCaptureWidth = Math.max(
@@ -412,40 +484,76 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				) * CODEC_ALIGNMENT,
 			);
 
-			const desktopVideoConstraints = {
-				mandatory: {
-					chromeMediaSource: CHROME_MEDIA_SOURCE,
-					chromeMediaSourceId: selectedSource.id,
-					maxWidth: TARGET_WIDTH,
-					maxHeight: TARGET_HEIGHT,
-					maxFrameRate: TARGET_FRAME_RATE,
-				},
-			};
+			if (shouldUseDisplayMedia) {
+				if (isLinux && systemAudioEnabled) {
+					toast.warning("System audio capture isn't supported on Linux yet; recording without it.");
+				}
 
-			if (systemAudioEnabled) {
+				const displayConstraints: DisplayMediaStreamOptions = {
+					video: {
+						width: { ideal: nativeCaptureWidth, max: TARGET_WIDTH },
+						height: { ideal: nativeCaptureHeight, max: TARGET_HEIGHT },
+						frameRate: { ideal: TARGET_FRAME_RATE, max: TARGET_FRAME_RATE },
+					},
+					audio: !isLinux && systemAudioEnabled,
+				};
+
 				try {
-					screenMediaStream = await navigator.mediaDevices.getUserMedia({
-						audio: {
-							mandatory: {
-								chromeMediaSource: CHROME_MEDIA_SOURCE,
-								chromeMediaSourceId: selectedSource.id,
+					screenMediaStream = await navigator.mediaDevices.getDisplayMedia(displayConstraints);
+				} catch (displayErr) {
+					if (!isLinux && systemAudioEnabled) {
+						console.warn("System audio capture failed, falling back to video-only:", displayErr);
+						toast.error(t("recording.systemAudioUnavailable"));
+						screenMediaStream = await navigator.mediaDevices.getDisplayMedia({
+							...displayConstraints,
+							audio: false,
+						});
+					} else {
+						throw displayErr;
+					}
+				}
+			} else {
+				const selectedSource = await window.electronAPI.getSelectedSource();
+				if (!selectedSource) {
+					alert(t("recording.selectSource"));
+					return;
+				}
+
+				const desktopVideoConstraints = {
+					mandatory: {
+						chromeMediaSource: CHROME_MEDIA_SOURCE,
+						chromeMediaSourceId: selectedSource.id,
+						maxWidth: TARGET_WIDTH,
+						maxHeight: TARGET_HEIGHT,
+						maxFrameRate: TARGET_FRAME_RATE,
+					},
+				};
+
+				if (systemAudioEnabled) {
+					try {
+						screenMediaStream = await navigator.mediaDevices.getUserMedia({
+							audio: {
+								mandatory: {
+									chromeMediaSource: CHROME_MEDIA_SOURCE,
+									chromeMediaSourceId: selectedSource.id,
+								},
 							},
-						},
-						video: desktopVideoConstraints,
-					} as unknown as MediaStreamConstraints);
-				} catch (audioErr) {
-					console.warn("System audio capture failed, falling back to video-only:", audioErr);
-					toast.error(t("recording.systemAudioUnavailable"));
+							video: desktopVideoConstraints,
+						} as unknown as MediaStreamConstraints);
+					} catch (audioErr) {
+						console.warn("System audio capture failed, falling back to video-only:", audioErr);
+						toast.error(t("recording.systemAudioUnavailable"));
+						screenMediaStream = await navigator.mediaDevices.getUserMedia({
+							audio: false,
+							video: desktopVideoConstraints,
+						} as unknown as MediaStreamConstraints);
+					}
+				} else {
 					screenMediaStream = await navigator.mediaDevices.getUserMedia({
 						audio: false,
 						video: desktopVideoConstraints,
 					} as unknown as MediaStreamConstraints);
 				}
-			} else {
-				screenMediaStream = await navigator.mediaDevices.getUserMedia({
-					audio: false,
-					video: desktopVideoConstraints,
-				} as unknown as MediaStreamConstraints);
 			}
 			screenStream.current = screenMediaStream;
 
@@ -550,8 +658,22 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			width = Math.floor(width / CODEC_ALIGNMENT) * CODEC_ALIGNMENT;
 			height = Math.floor(height / CODEC_ALIGNMENT) * CODEC_ALIGNMENT;
 
-			const videoBitsPerSecond = computeBitrate(width, height);
-			const mimeType = selectMimeType();
+			const videoBitsPerSecond = computeBitrate(width, height, isLinux);
+			const mimeCandidates = getMimeTypeCandidates(isLinux);
+			const hasAudio = stream.current.getAudioTracks().length > 0;
+			const audioBitsPerSecond = hasAudio
+				? systemAudioTrack
+					? AUDIO_BITRATE_SYSTEM
+					: AUDIO_BITRATE_VOICE
+				: undefined;
+
+			const { handle: activeScreenHandle, mimeType } = createRecorderWithFallback(
+				stream.current,
+				mimeCandidates,
+				videoBitsPerSecond,
+				audioBitsPerSecond,
+			);
+			screenRecorder.current = activeScreenHandle;
 
 			console.log(
 				`Recording at ${width}x${height} @ ${frameRate ?? TARGET_FRAME_RATE}fps using ${mimeType} / ${Math.round(
@@ -559,27 +681,58 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				)} Mbps`,
 			);
 
-			const hasAudio = stream.current.getAudioTracks().length > 0;
-			screenRecorder.current = createRecorderHandle(stream.current, {
-				mimeType,
-				videoBitsPerSecond,
-				...(hasAudio
-					? { audioBitsPerSecond: systemAudioTrack ? AUDIO_BITRATE_SYSTEM : AUDIO_BITRATE_VOICE }
-					: {}),
-			});
-			screenRecorder.current.recorder.addEventListener(
+			activeScreenHandle.recorder.addEventListener(
 				"error",
-				() => {
+				(event) => {
+					const mediaError = (event as { error?: Error }).error;
+					const message = mediaError?.message || "Screen recording failed.";
+					console.error("Screen MediaRecorder error:", mediaError ?? event);
+					toast.error(message);
+					allowAutoFinalize.current = false;
 					setRecording(false);
+					setPaused(false);
+					setElapsedSeconds(0);
+					accumulatedDurationMs.current = 0;
+					segmentStartedAt.current = null;
+					screenRecorder.current = null;
+					webcamRecorder.current = null;
+					window.electronAPI?.setRecordingState(false);
+					teardownMedia();
+				},
+				{ once: true },
+			);
+
+			videoTrack.addEventListener(
+				"ended",
+				() => {
+					if (allowAutoFinalize.current) {
+						stopRecording.current();
+					}
 				},
 				{ once: true },
 			);
 
 			if (webcamStream.current) {
-				webcamRecorder.current = createRecorderHandle(webcamStream.current, {
-					mimeType,
-					videoBitsPerSecond: Math.min(videoBitsPerSecond, BITRATE_BASE),
-				});
+				try {
+					const webcamBitrate = isLinux
+						? Math.min(videoBitsPerSecond, WEBCAM_MAX_BITRATE_LINUX)
+						: Math.min(videoBitsPerSecond, BITRATE_BASE);
+					const { handle: activeWebcamHandle } = createRecorderWithFallback(
+						webcamStream.current,
+						mimeCandidates,
+						webcamBitrate,
+					);
+					webcamRecorder.current = activeWebcamHandle;
+				} catch (webcamRecError) {
+					console.warn(
+						"Failed to start webcam recorder; continuing with screen recording only:",
+						webcamRecError,
+					);
+					toast.warning("Webcam recording failed to start; recording screen only.");
+					webcamStream.current.getTracks().forEach((track) => track.stop());
+					webcamStream.current = null;
+					webcamRecorder.current = null;
+				}
 			}
 
 			recordingId.current = Date.now();
@@ -613,17 +766,23 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			}
 		} catch (error) {
 			console.error("Failed to start recording:", error);
+			const errorName = error instanceof Error ? error.name : "";
 			const errorMsg = error instanceof Error ? error.message : "Failed to start recording";
-			if (
+			const isPermissionOrStateError =
+				errorName === "NotAllowedError" ||
+				errorName === "AbortError" ||
 				errorMsg.includes("Permission denied") ||
 				errorMsg.includes("NotAllowedError") ||
 				errorMsg.includes("InvalidStateError") ||
 				errorMsg.includes("Invalid state") ||
-				errorMsg.includes("invalid state")
-			) {
+				errorMsg.includes("invalid state");
+
+			if (isMac && isPermissionOrStateError) {
 				toast.error(
 					"Screen Recording permission is required. Please enable it in macOS System Settings > Privacy & Security > Screen & System Audio Recording.",
 				);
+			} else if (errorName === "NotAllowedError" || errorName === "AbortError") {
+				toast.error("Screen capture was canceled or denied.");
 			} else {
 				toast.error(errorMsg);
 			}
@@ -634,6 +793,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			segmentStartedAt.current = null;
 			screenRecorder.current = null;
 			webcamRecorder.current = null;
+			window.electronAPI?.setRecordingState(false);
 			teardownMedia();
 		}
 	};
@@ -680,6 +840,12 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 
 	const toggleRecording = () => {
 		recording ? stopRecording.current() : startRecording();
+	};
+
+	const startDisplayCapture = () => {
+		if (!recording) {
+			void startRecording({ useDisplayMedia: true });
+		}
 	};
 
 	const restartRecording = async () => {
@@ -785,6 +951,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		paused,
 		elapsedSeconds,
 		toggleRecording,
+		startDisplayCapture,
 		togglePaused,
 		restartRecording,
 		cancelRecording,

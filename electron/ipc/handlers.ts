@@ -193,7 +193,16 @@ const DEFAULT_WEBCAM_PREVIEW_STATE: WebcamPreviewState = {
 };
 
 let selectedSource: SelectedSource | null = null;
+let cachedOverlaySources = new Map<string, Electron.DesktopCapturerSource>();
 let currentProjectPath: string | null = null;
+
+export function getSelectedSource(): SelectedSource | null {
+	return selectedSource;
+}
+
+export function setSelectedSource(source: SelectedSource | null): void {
+	selectedSource = source;
+}
 let currentRecordingSession: RecordingSession | null = null;
 let webcamPreviewState: WebcamPreviewState = { ...DEFAULT_WEBCAM_PREVIEW_STATE };
 
@@ -1070,6 +1079,7 @@ export function registerIpcHandlers(
 	ipcMain.handle("open-display-overlays", async () => {
 		try {
 			const displayNames: Record<string, string> = {};
+			cachedOverlaySources = new Map();
 			try {
 				const sources = await desktopCapturer.getSources({
 					types: ["screen"],
@@ -1077,6 +1087,7 @@ export function registerIpcHandlers(
 				});
 				for (const s of sources) {
 					displayNames[s.display_id] = s.name;
+					cachedOverlaySources.set(s.display_id, s);
 				}
 			} catch (capturerError) {
 				console.warn(
@@ -1088,7 +1099,8 @@ export function registerIpcHandlers(
 				for (const d of displays) {
 					const idStr = d.id.toString();
 					if (idStr === primaryId) {
-						displayNames[idStr] = "Built-in Retina Display";
+						displayNames[idStr] =
+							process.platform === "darwin" ? "Built-in Retina Display" : "Built-in Display";
 					} else {
 						displayNames[idStr] = `External Display (${d.bounds.width}x${d.bounds.height})`;
 					}
@@ -1111,34 +1123,39 @@ export function registerIpcHandlers(
 		try {
 			closeDisplayOverlayWindows();
 
-			try {
-				const sources = await desktopCapturer.getSources({
-					types: ["screen"],
-					thumbnailSize: { width: 1, height: 1 },
-				});
-				const matched = sources.find((s) => s.display_id === displayId);
-				if (matched) {
-					selectedSource = {
-						id: matched.id,
-						name: matched.name,
-						display_id: matched.display_id,
-						thumbnail: null,
-						appIcon: null,
-					};
-				} else {
-					selectedSource = {
-						id: `screen:${displayId}`,
-						name: "Screen",
-						display_id: displayId,
-						thumbnail: null,
-						appIcon: null,
-					};
+			// Prefer the source already fetched in open-display-overlays to avoid
+			// triggering a duplicate Wayland portal prompt.
+			let matched: Electron.DesktopCapturerSource | undefined = cachedOverlaySources.get(displayId);
+
+			if (!matched && cachedOverlaySources.size === 1) {
+				matched = cachedOverlaySources.values().next().value;
+			}
+
+			if (!matched && process.platform !== "linux") {
+				try {
+					const sources = await desktopCapturer.getSources({
+						types: ["screen"],
+						thumbnailSize: { width: 1, height: 1 },
+					});
+					matched = sources.find((s) => s.display_id === displayId) ?? sources[0];
+				} catch (capturerError) {
+					console.warn("desktopCapturer.getSources failed in select, falling back:", capturerError);
 				}
-			} catch (capturerError) {
-				console.warn(
-					"desktopCapturer.getSources failed in select, using manual id:",
-					capturerError,
-				);
+			}
+
+			if (matched) {
+				selectedSource = {
+					id: matched.id,
+					name: matched.name,
+					display_id: matched.display_id,
+					thumbnail: null,
+					appIcon: null,
+				};
+			} else if (process.platform === "linux") {
+				// On Linux, let getDisplayMedia handle source selection via the portal
+				// instead of fabricating an invalid screen:<displayId> ID.
+				selectedSource = null;
+			} else {
 				selectedSource = {
 					id: `screen:${displayId}`,
 					name: "Screen",
@@ -1148,6 +1165,8 @@ export function registerIpcHandlers(
 				};
 			}
 
+			cachedOverlaySources.clear();
+
 			const mainWin = getMainWindow();
 			if (mainWin && !mainWin.isDestroyed()) {
 				mainWin.webContents.send("start-recording");
@@ -1156,19 +1175,7 @@ export function registerIpcHandlers(
 			return { success: true };
 		} catch (error) {
 			console.error("Failed to select display and start:", error);
-			// Even if everything fails, try triggering HUD recording
-			selectedSource = {
-				id: `screen:${displayId}`,
-				name: "Screen",
-				display_id: displayId,
-				thumbnail: null,
-				appIcon: null,
-			};
-			const mainWin = getMainWindow();
-			if (mainWin && !mainWin.isDestroyed()) {
-				mainWin.webContents.send("start-recording");
-			}
-			return { success: true };
+			return { success: false, error: String(error) };
 		}
 	});
 
@@ -1176,22 +1183,36 @@ export function registerIpcHandlers(
 		"confirm-area-selection",
 		async (_event, selection: { x: number; y: number; width: number; height: number }) => {
 			closeAreaSelectorWindow();
-			const primaryDisplay = screen.getPrimaryDisplay();
-			try {
-				const sources = await desktopCapturer.getSources({
-					types: ["screen"],
-					thumbnailSize: { width: 1, height: 1 },
-				});
-				const matched = sources.find((s) => s.display_id === primaryDisplay.id.toString());
-				if (matched) {
-					selectedSource = {
-						id: matched.id,
-						name: matched.name,
-						display_id: matched.display_id,
-						thumbnail: null,
-						appIcon: null,
-					};
-				} else {
+			if (process.platform === "linux") {
+				// Defer screen capture prompting to getDisplayMedia in the renderer so
+				// Linux/Wayland only shows a single system share dialog.
+				selectedSource = null;
+			} else {
+				const primaryDisplay = screen.getPrimaryDisplay();
+				try {
+					const sources = await desktopCapturer.getSources({
+						types: ["screen"],
+						thumbnailSize: { width: 1, height: 1 },
+					});
+					const matched = sources.find((s) => s.display_id === primaryDisplay.id.toString());
+					if (matched) {
+						selectedSource = {
+							id: matched.id,
+							name: matched.name,
+							display_id: matched.display_id,
+							thumbnail: null,
+							appIcon: null,
+						};
+					} else {
+						selectedSource = {
+							id: `screen:${primaryDisplay.id}`,
+							name: "Screen",
+							display_id: primaryDisplay.id.toString(),
+							thumbnail: null,
+							appIcon: null,
+						};
+					}
+				} catch (_e) {
 					selectedSource = {
 						id: `screen:${primaryDisplay.id}`,
 						name: "Screen",
@@ -1200,14 +1221,6 @@ export function registerIpcHandlers(
 						appIcon: null,
 					};
 				}
-			} catch (_e) {
-				selectedSource = {
-					id: `screen:${primaryDisplay.id}`,
-					name: "Screen",
-					display_id: primaryDisplay.id.toString(),
-					thumbnail: null,
-					appIcon: null,
-				};
 			}
 
 			// Broadcast selected area to all windows

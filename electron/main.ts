@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
 	app,
 	BrowserWindow,
+	desktopCapturer,
 	dialog,
 	ipcMain,
 	Menu,
@@ -13,7 +14,7 @@ import {
 	Tray,
 } from "electron";
 import { mainT, setMainLocale } from "./i18n";
-import { registerIpcHandlers } from "./ipc/handlers";
+import { getSelectedSource, registerIpcHandlers, setSelectedSource } from "./ipc/handlers";
 import {
 	createEditorWindow,
 	createHudOverlayWindow,
@@ -68,6 +69,7 @@ let sourceSelectorWindow: BrowserWindow | null = null;
 let webcamPreviewWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let selectedSourceName = "";
+let isCurrentlyRecording = false;
 
 // Tray Icons
 const defaultTrayIcon = getTrayIcon("openstudio-tray.png", 24, 24);
@@ -353,7 +355,10 @@ function createWebcamPreviewWindowWrapper() {
 // On macOS, applications and their menu bar stay active until the user quits
 // explicitly with Cmd + Q.
 app.on("window-all-closed", () => {
-	// Keep app running (macOS behavior)
+	// Keep app running on macOS (or while actively recording); quit cleanly on Linux.
+	if (process.platform === "linux" && !isCurrentlyRecording) {
+		app.quit();
+	}
 });
 
 app.on("activate", () => {
@@ -375,6 +380,41 @@ app.whenReady().then(async () => {
 	session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
 		const allowed = ["media", "audioCapture", "microphone", "videoCapture", "camera"];
 		callback(allowed.includes(permission));
+	});
+
+	session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+		try {
+			const sources = await desktopCapturer.getSources({
+				types: request.videoRequested ? ["screen", "window"] : ["screen"],
+				thumbnailSize: { width: 1, height: 1 },
+			});
+			const preferredSource = getSelectedSource();
+			const preferredId = typeof preferredSource?.id === "string" ? preferredSource.id : undefined;
+			const matched = preferredId ? sources.find((s) => s.id === preferredId) : undefined;
+			const video = matched ?? sources[0];
+
+			if (!video) {
+				callback({});
+				return;
+			}
+
+			setSelectedSource({
+				id: video.id,
+				name: video.name,
+				display_id: video.display_id,
+				thumbnail: null,
+				appIcon: null,
+			});
+
+			callback({
+				video,
+				// Electron loopback audio via setDisplayMediaRequestHandler is only supported on Windows.
+				...(request.audioRequested && process.platform === "win32" ? { audio: "loopback" } : {}),
+			});
+		} catch (error) {
+			console.error("Failed to handle display media request:", error);
+			callback({});
+		}
 	});
 
 	// Request microphone permission from macOS
@@ -419,6 +459,7 @@ app.whenReady().then(async () => {
 		createWebcamPreviewWindowWrapper,
 		() => webcamPreviewWindow,
 		(recording: boolean, sourceName: string) => {
+			isCurrentlyRecording = recording;
 			selectedSourceName = sourceName;
 			if (!tray) createTray();
 			updateTrayMenu(recording);

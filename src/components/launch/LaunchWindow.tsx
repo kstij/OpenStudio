@@ -130,6 +130,7 @@ export function LaunchWindow() {
 		paused,
 		elapsedSeconds,
 		toggleRecording,
+		startDisplayCapture,
 		togglePaused,
 		restartRecording,
 		cancelRecording,
@@ -203,6 +204,18 @@ export function LaunchWindow() {
 
 	const [selectedSource, setSelectedSource] = useState("Screen");
 	const [hasSelectedSource, setHasSelectedSource] = useState(false);
+	const [isLinux, setIsLinux] = useState(false);
+
+	useEffect(() => {
+		window.electronAPI
+			?.getPlatform?.()
+			.then((platform) => {
+				setIsLinux(platform === "linux");
+			})
+			.catch(() => {
+				setIsLinux(false);
+			});
+	}, []);
 
 	useEffect(() => {
 		const checkSelectedSource = async () => {
@@ -492,7 +505,9 @@ export function LaunchWindow() {
 						<button
 							onClick={() => {
 								setActiveMode("display");
-								if (window.electronAPI && window.electronAPI.openDisplayOverlays) {
+								if (isLinux) {
+									startDisplayCapture();
+								} else if (window.electronAPI && window.electronAPI.openDisplayOverlays) {
 									window.electronAPI.openDisplayOverlays();
 								} else {
 									openSourceSelector("screens");
@@ -515,7 +530,11 @@ export function LaunchWindow() {
 						<button
 							onClick={() => {
 								setActiveMode("window");
-								openSourceSelector("windows");
+								if (isLinux) {
+									startDisplayCapture();
+								} else {
+									openSourceSelector("windows");
+								}
 							}}
 							className={`flex flex-col items-center justify-center gap-1.5 px-3 py-1 rounded-lg transition-all duration-150 cursor-pointer border-none bg-transparent outline-none ${styles.electronNoDrag} ${
 								activeMode === "window"
