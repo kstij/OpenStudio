@@ -218,7 +218,10 @@ export function createWebcamPreviewWindow(): BrowserWindow {
 
 	// Keep preview monitor-only and out of desktop captures when possible.
 	win.setContentProtection(true);
-	win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+	win.setVisibleOnAllWorkspaces(
+		true,
+		process.platform === "darwin" ? { visibleOnFullScreen: true } : undefined,
+	);
 
 	if (VITE_DEV_SERVER_URL) {
 		win.loadURL(`${VITE_DEV_SERVER_URL}?windowType=webcam-preview`);
@@ -250,7 +253,7 @@ export function createDisplayOverlayWindows(displayNames: Record<string, string>
 			alwaysOnTop: true,
 			skipTaskbar: true,
 			hasShadow: false,
-			enableLargerThanScreen: true,
+			...(process.platform === "darwin" ? { enableLargerThanScreen: true } : {}),
 			webPreferences: {
 				preload: path.join(__dirname, "preload.mjs"),
 				nodeIntegration: false,
@@ -258,7 +261,10 @@ export function createDisplayOverlayWindows(displayNames: Record<string, string>
 			},
 		});
 
-		win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+		win.setVisibleOnAllWorkspaces(
+			true,
+			process.platform === "darwin" ? { visibleOnFullScreen: true } : undefined,
+		);
 
 		const queryParams = new URLSearchParams({
 			windowType: "display-overlay",
@@ -324,7 +330,7 @@ export function createAreaSelectorWindow(): BrowserWindow {
 		alwaysOnTop: true,
 		skipTaskbar: true,
 		hasShadow: false,
-		enableLargerThanScreen: true,
+		...(process.platform === "darwin" ? { enableLargerThanScreen: true } : {}),
 		webPreferences: {
 			preload: path.join(__dirname, "preload.mjs"),
 			nodeIntegration: false,
@@ -332,7 +338,10 @@ export function createAreaSelectorWindow(): BrowserWindow {
 		},
 	});
 
-	win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+	win.setVisibleOnAllWorkspaces(
+		true,
+		process.platform === "darwin" ? { visibleOnFullScreen: true } : undefined,
+	);
 
 	if (VITE_DEV_SERVER_URL) {
 		win.loadURL(`${VITE_DEV_SERVER_URL}?windowType=area-selector`);
